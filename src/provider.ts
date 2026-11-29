@@ -1,14 +1,7 @@
-import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult } from '@vault-flow/provider-api';
+import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, Page, Response, BrowserContext } from '@vault-flow/provider-api';
 import { MediaType, FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
-import puppeteer from 'puppeteer-extra';
-import StealthPlugin from 'puppeteer-extra-plugin-stealth';
-import type { Browser, Page, HTTPResponse } from 'puppeteer-core';
 import { InstagramItem, NewApiResponse, SavedPostsApiResponse, parseApiResponse, parseSavedPostsResponse, getMediaUrls } from './api';
 import { unsavePage } from './actions';
-
-puppeteer.use(StealthPlugin());
-
-const STORAGE_KEY_COOKIES = 'cookies';
 
 function sanitizeDirName(name: string): string {
   return name
@@ -18,27 +11,32 @@ function sanitizeDirName(name: string): string {
     .trim() || 'unknown';
 }
 
+interface ParsedCookie { name: string; value: string; domain: string; path: string }
+
 export class InstagramSavedProvider implements VaultProvider {
   constructor() {}
 
-  private parseCookies(cookies: string, domain: string): { name: string; value: string; domain: string; path: string }[] {
+  private parseCookies(cookies: string, domain: string): ParsedCookie[] {
     return cookies.split(';').map(c => c.trim()).filter(Boolean).map(pair => {
       const [name, ...valueParts] = pair.split('=');
       return { name: name.trim(), value: valueParts.join('=').trim(), domain, path: '/' };
     }).filter(c => c.name && c.value);
   }
 
-  private async launchBrowser(ctx: ProviderContext, cookies?: string): Promise<{ browser: Browser; page: Page }> {
-    const browser = await puppeteer.launch({
-      headless: true,
-      executablePath: process.env.CHROME_PATH || undefined,
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
-    }) as Browser;
-    const cookieStr = cookies || (ctx.config.cookies as string) || '';
-    const puppeteerCookies = this.parseCookies(cookieStr, '.instagram.com');
-    if (puppeteerCookies.length > 0) await browser.setCookie(...puppeteerCookies);
-    const page = await browser.newPage();
-    return { browser, page };
+  /**
+   * Keep the context's cookie jar and config.cookies in sync.
+   * The context is the source of truth (persisted by the core); config.cookies
+   * is seeded on first use and re-imported when the user edits it manually.
+   */
+  private async syncCookies(ctx: ProviderContext, context: BrowserContext, cookieStr?: string): Promise<void> {
+    const cfgCookies = (cookieStr || (ctx.config.cookies as string) || '').trim();
+    const parsed = this.parseCookies(cfgCookies, '.instagram.com');
+    if (!cfgCookies || parsed.length === 0) return;
+    const marker = ((ctx.storage.get<string>('_cookies_sync')) || '').trim();
+    const existing = await context.cookies('https://www.instagram.com').catch(() => []);
+    if (cfgCookies !== marker || existing.length === 0) {
+      await context.addCookies(parsed);
+    }
   }
 
   private msg(locale: string, key: string, fallback: string): string {
@@ -71,7 +69,7 @@ export class InstagramSavedProvider implements VaultProvider {
   private async checkLogin(page: Page, timeout = 60000): Promise<{ username: string; userId: string }> {
     let username = '', userId = '';
     try {
-      await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle2', timeout });
+      await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle', timeout });
       await new Promise<void>(r => setTimeout(r, 3000));
 
       const result = await page.evaluate(() => {
@@ -117,7 +115,7 @@ export class InstagramSavedProvider implements VaultProvider {
     const seenIds = new Set<string>();
     const savedUrl = `https://www.instagram.com/${username}/saved/all-posts/`;
 
-    const handler = async (res: HTTPResponse) => {
+    const handler = async (res: Response) => {
       const url = res.url();
       try {
         if (url.includes('/api/v1/feed/saved/posts/')) {
@@ -149,7 +147,7 @@ export class InstagramSavedProvider implements VaultProvider {
     page.on('response', handler);
     try {
       try {
-        await page.goto(savedUrl, { waitUntil: 'networkidle2', timeout: 60000 });
+        await page.goto(savedUrl, { waitUntil: 'networkidle', timeout: 60000 });
       } catch (_navErr) { /* */ }
       for (let i = 0; i < 15 && allItems.length === 0; i++) {
         await new Promise<void>(r => setTimeout(r, 1000));
@@ -174,13 +172,12 @@ export class InstagramSavedProvider implements VaultProvider {
     const startTime = Date.now();
     console.log(`[instagram] executeTask: ${ctx.taskId}`);
 
-    let browser: Browser | null = null;
     let page: Page | null = null;
 
     try {
-      const launched = await this.launchBrowser(ctx);
-      browser = launched.browser;
-      page = launched.page;
+      const context = await ctx.getBrowserContext(ctx.taskId);
+      await this.syncCookies(ctx, context);
+      page = await context.newPage();
 
       const { username, userId } = await this.checkLogin(page);
 
@@ -193,7 +190,7 @@ export class InstagramSavedProvider implements VaultProvider {
       const handle = userId;
 
       const handleUnsave = async (item: InstagramItem) => {
-        const actionPage = await browser!.newPage();
+        const actionPage = await context.newPage();
         let ok = false;
         try {
           ok = await unsavePage(actionPage, item.detailUrl);
@@ -310,10 +307,11 @@ export class InstagramSavedProvider implements VaultProvider {
 
       // Refresh cookies after task execution
       try {
-        const currentCookies = await browser!.cookies();
-        const cookieStr = currentCookies.map((c: any) => `${c.name}=${c.value}`).join('; ');
+        const currentCookies = await context.cookies();
+        const cookieStr = currentCookies.map(c => `${c.name}=${c.value}`).join('; ');
         if (cookieStr) {
           ctx.saveConfig({ ...ctx.config, cookies: cookieStr });
+          ctx.storage.set('_cookies_sync', cookieStr);
         }
       } catch (_e) { /* ignore cookie refresh errors */ }
 
@@ -329,12 +327,6 @@ export class InstagramSavedProvider implements VaultProvider {
       return { state: TaskState.Error, message: (err as Error).message, downloaded: 0, failed: 0, total: 0, duration: Date.now() - startTime };
     } finally {
       if (page) await page.close().catch(() => {});
-      if (browser) {
-        await Promise.race([
-          browser.close(),
-          new Promise<void>(r => setTimeout(() => { try { (browser as any).process()?.kill(); } catch {} r(); }, 10000)),
-        ]).catch(() => {});
-      }
     }
   }
 }

@@ -1,10 +1,10 @@
-import type { Page } from 'puppeteer-core';
+import type { Page } from '@vault-flow/provider-api';
 
 export async function unsavePage(page: Page, detailUrl: string): Promise<boolean> {
   for (let retry = 0; retry < 3; retry++) {
     await new Promise<void>(r => setTimeout(r, 3000));
     try {
-      await page.goto(detailUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+      await page.goto(detailUrl, { waitUntil: 'networkidle', timeout: 30000 });
       await new Promise<void>(r => setTimeout(r, 5000));
 
       const state = await page.evaluate(() => {
