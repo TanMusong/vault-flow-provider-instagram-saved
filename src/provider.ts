@@ -42,6 +42,7 @@ export class InstagramSavedProvider implements VaultProvider {
   private msg(locale: string, key: string, fallback: string): string {
     const messages: Record<string, Record<string, string>> = {
       'cookie_required': { 'zh-CN': '请填写 Cookie', 'zh-TW': '請填寫 Cookie', 'en-US': 'Cookies are required' },
+      'name_required': { 'zh-CN': '请填写任务名称', 'zh-TW': '請填寫任務名稱', 'en-US': 'Task name is required' },
       'login_failed': { 'zh-CN': 'Instagram 登录失败，请检查 Cookie', 'zh-TW': 'Instagram 登入失敗，請檢查 Cookie', 'en-US': 'Invalid cookies or login failed' },
       'login_expired': { 'zh-CN': 'Instagram 登录已过期', 'zh-TW': 'Instagram 登入已過期', 'en-US': 'Instagram login expired' },
     };
@@ -54,7 +55,10 @@ export class InstagramSavedProvider implements VaultProvider {
     if (!cookies) {
       return { success: false, message: this.msg(ctx.locale, 'cookie_required', 'Cookies are required') };
     }
-    const taskName = (ctx.config.taskName as string) || `Task-${new Date().toISOString().slice(0, 10)}`;
+    const taskName = ((ctx.config.taskName as string) || '').trim();
+    if (!taskName) {
+      return { success: false, message: this.msg(ctx.locale, 'name_required', 'Task name is required') };
+    }
     return { success: true, name: taskName };
   }
 
