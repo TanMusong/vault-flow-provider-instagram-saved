@@ -1,4 +1,4 @@
-import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, Page, Response, BrowserContext } from '@vault-flow/provider-api';
+import type { VaultProvider, ProviderContext, DownloadFile, AddTaskResult, DeleteTaskResult, ExecuteTaskResult, TaskErrorResult, Page, Response } from '@vault-flow/provider-api';
 import { MediaType, FileStatus, DownloadStatus, TaskState } from '@vault-flow/provider-api';
 import { InstagramItem, NewApiResponse, SavedPostsApiResponse, parseApiResponse, parseSavedPostsResponse, getMediaUrls } from './api';
 import { unsavePage } from './actions';
@@ -11,37 +11,12 @@ function sanitizeDirName(name: string): string {
     .trim() || 'unknown';
 }
 
-interface ParsedCookie { name: string; value: string; domain: string; path: string }
-
 export class InstagramSavedProvider implements VaultProvider {
   constructor() {}
 
-  private parseCookies(cookies: string, domain: string): ParsedCookie[] {
-    return cookies.split(';').map(c => c.trim()).filter(Boolean).map(pair => {
-      const [name, ...valueParts] = pair.split('=');
-      return { name: name.trim(), value: valueParts.join('=').trim(), domain, path: '/' };
-    }).filter(c => c.name && c.value);
-  }
-
-  /**
-   * Keep the context's cookie jar and config.cookies in sync.
-   * The context is the source of truth (persisted by the core); config.cookies
-   * is seeded on first use and re-imported when the user edits it manually.
-   */
-  private async syncCookies(ctx: ProviderContext, context: BrowserContext, cookieStr?: string): Promise<void> {
-    const cfgCookies = (cookieStr || (ctx.config.cookies as string) || '').trim();
-    const parsed = this.parseCookies(cfgCookies, '.instagram.com');
-    if (!cfgCookies || parsed.length === 0) return;
-    const marker = ((ctx.storage.get<string>('_cookies_sync')) || '').trim();
-    const existing = await context.cookies('https://www.instagram.com').catch(() => []);
-    if (cfgCookies !== marker || existing.length === 0) {
-      await context.addCookies(parsed);
-    }
-  }
-
   private msg(locale: string, key: string, fallback: string): string {
     const messages: Record<string, Record<string, string>> = {
-      'cookie_required': { 'zh-CN': '请填写 Cookie', 'zh-TW': '請填寫 Cookie', 'en-US': 'Cookies are required' },
+      'login_required': { 'zh-CN': '请先登录', 'zh-TW': '請先登入', 'en-US': 'Please log in first' },
       'name_required': { 'zh-CN': '请填写任务名称', 'zh-TW': '請填寫任務名稱', 'en-US': 'Task name is required' },
       'login_failed': { 'zh-CN': 'Instagram 登录失败，请检查 Cookie', 'zh-TW': 'Instagram 登入失敗，請檢查 Cookie', 'en-US': 'Invalid cookies or login failed' },
       'login_expired': { 'zh-CN': 'Instagram 登录已过期', 'zh-TW': 'Instagram 登入已過期', 'en-US': 'Instagram login expired' },
@@ -51,13 +26,19 @@ export class InstagramSavedProvider implements VaultProvider {
   }
 
   async addTask(ctx: ProviderContext): Promise<AddTaskResult | TaskErrorResult> {
-    const cookies = (ctx.config.cookies as string) || '';
-    if (!cookies) {
-      return { success: false, message: this.msg(ctx.locale, 'cookie_required', 'Cookies are required') };
-    }
     const taskName = ((ctx.config.taskName as string) || '').trim();
     if (!taskName) {
       return { success: false, message: this.msg(ctx.locale, 'name_required', 'Task name is required') };
+    }
+    const context = await ctx.getBrowserContext(ctx.taskId);
+    const page = await context.newPage();
+    try {
+      const { username } = await this.checkLogin(page, 30000);
+      if (!username) {
+        return { success: false, message: this.msg(ctx.locale, 'login_required', 'Please log in first') };
+      }
+    } finally {
+      await page.close().catch(() => {});
     }
     return { success: true, name: taskName };
   }
@@ -77,7 +58,7 @@ export class InstagramSavedProvider implements VaultProvider {
       await new Promise<void>(r => setTimeout(r, 3000));
 
       const result = await page.evaluate(() => {
-        if (window.location.href.includes('login')) return { displayName: '', handle: '' };
+        if (window.location.href.includes('login') || document.querySelector('#login_form')) return { displayName: '', handle: '' };
 
         let handle = '';
         const links = document.querySelectorAll('a');
@@ -180,7 +161,7 @@ export class InstagramSavedProvider implements VaultProvider {
 
     try {
       const context = await ctx.getBrowserContext(ctx.taskId);
-      await this.syncCookies(ctx, context);
+      const cookieStr = (await context.cookies()).map(c => `${c.name}=${c.value}`).join('; ');
       page = await context.newPage();
 
       const { username, userId } = await this.checkLogin(page);
@@ -254,14 +235,13 @@ export class InstagramSavedProvider implements VaultProvider {
             files, dataJson: { detailUrl: item.detailUrl, raw: item.raw }
           });
 
-          const cookies = (ctx.config.cookies as string) || '';
           for (const dl of mediaUrls) {
             for (const url of dl.urls) {
               try {
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), 30000);
                 const response = await fetch(url, {
-                  headers: { 'Cookie': cookies, 'Referer': 'https://www.instagram.com/' },
+                  headers: { 'Cookie': cookieStr, 'Referer': 'https://www.instagram.com/' },
                   signal: controller.signal,
                 });
                 clearTimeout(timeout);
@@ -308,16 +288,6 @@ export class InstagramSavedProvider implements VaultProvider {
         }
         ctx.emitTaskProgress(i + 1, items.length);
       }
-
-      // Refresh cookies after task execution
-      try {
-        const currentCookies = await context.cookies();
-        const cookieStr = currentCookies.map(c => `${c.name}=${c.value}`).join('; ');
-        if (cookieStr) {
-          ctx.saveConfig({ ...ctx.config, cookies: cookieStr });
-          ctx.storage.set('_cookies_sync', cookieStr);
-        }
-      } catch (_e) { /* ignore cookie refresh errors */ }
 
       return {
         state: TaskState.Success,
