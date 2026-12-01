@@ -54,7 +54,7 @@ export class InstagramSavedProvider implements VaultProvider {
   private async checkLogin(page: Page, timeout = 60000): Promise<{ username: string; userId: string }> {
     let username = '', userId = '';
     try {
-      await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle', timeout });
+      await page.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout });
       await new Promise<void>(r => setTimeout(r, 3000));
 
       const result = await page.evaluate(() => {
@@ -132,7 +132,7 @@ export class InstagramSavedProvider implements VaultProvider {
     page.on('response', handler);
     try {
       try {
-        await page.goto(savedUrl, { waitUntil: 'networkidle', timeout: 60000 });
+        await page.goto(savedUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
       } catch (_navErr) { /* */ }
       for (let i = 0; i < 15 && allItems.length === 0; i++) {
         await new Promise<void>(r => setTimeout(r, 1000));
