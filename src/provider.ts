@@ -236,6 +236,9 @@ export class InstagramSavedProvider implements VaultProvider {
           });
 
           for (const dl of mediaUrls) {
+            const dest = ctx.path.join(userDir, dl.filename);
+            const fi = files.findIndex(f => f.filename === dl.filename);
+            let savedFile = false;
             for (const url of dl.urls) {
               try {
                 const controller = new AbortController();
@@ -246,21 +249,40 @@ export class InstagramSavedProvider implements VaultProvider {
                 });
                 clearTimeout(timeout);
                 if (response.ok) {
-                  const buffer = await response.arrayBuffer();
-                  const dest = ctx.path.join(userDir, dl.filename);
-                  ctx.fs.writeFileSync(dest, Buffer.from(buffer) as unknown as string);
-                  const fi = files.findIndex(f => f.filename === dl.filename);
+                  if (!response.body) throw new Error('empty response body');
+                  // Stream to disk chunk by chunk — buffering whole media files
+                  // in memory OOM-killed the host process on small machines.
+                  ctx.fs.writeFileSync(dest, new Uint8Array(0));
+                  const reader = response.body.getReader();
+                  let received = 0;
+                  for (; ;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value && value.length) {
+                      ctx.fs.appendFileSync(dest, value);
+                      received += value.length;
+                    }
+                  }
                   if (fi >= 0) {
-                    files[fi].fileSize = buffer.byteLength;
-                    files[fi].fileExpectedSize = buffer.byteLength;
+                    files[fi].fileSize = received;
+                    files[fi].fileExpectedSize = Number(response.headers.get('content-length')) || received;
                     files[fi].url = url;
                     files[fi].fileStatus = FileStatus.Success;
                     ctx.updateDownloadRecord(item.id, { files });
                   }
+                  savedFile = true;
                   break;
                 }
               } catch (e) {
                 ctx.addLog('warn', `Download error for ${dl.filename}: ${(e as Error).message?.slice(0, 80)}`);
+              }
+            }
+            if (!savedFile) {
+              // Drop the partial file of a failed attempt.
+              ctx.fs.writeFileSync(dest, new Uint8Array(0));
+              if (fi >= 0) {
+                files[fi].fileStatus = FileStatus.Failed;
+                ctx.updateDownloadRecord(item.id, { files });
               }
             }
           }
