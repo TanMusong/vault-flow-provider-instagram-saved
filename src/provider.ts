@@ -4,11 +4,11 @@ import { InstagramItem, NewApiResponse, SavedPostsApiResponse, parseApiResponse,
 import { unsavePage } from './actions';
 
 function sanitizeDirName(name: string): string {
-  return name
+  const cleaned = name
     .replace(/[\\/:*?"<>|]/g, '_')
-    .replace(/\.+$/, '')
-    .replace(/\s+$/, '')
     .trim() || 'unknown';
+  // Filesystems cap name components (~255 bytes); names can be arbitrarily long.
+  return cleaned.slice(0, 60).replace(/\.+$/, '').replace(/\s+$/, '') || 'unknown';
 }
 
 export class InstagramSavedProvider implements VaultProvider {
